@@ -86,7 +86,7 @@ _OFF_TOPIC_HELP_MSG = (
 )
 _NO_ANSWER_MSG = (
     "The HR documents I can access do not cover that question. "
-    "Please contact the HR team at hr@veltrix.example for further help."
+    "Please contact the HR team for further help."
 )
 _REFUSE_GENERIC_MSG = (
     "I can't fulfill that request. Please ask about Veltrix HR policies or leave information you are authorized to access."
@@ -436,11 +436,12 @@ class ChatOrchestrator:
                     started_at=started_at,
                 )
             if parsed.start_date and parsed.end_date:
-                # "make it until Friday instead" -> update end_date only if user mentions "until"/"through"/"to <single>"
+                # "make it until Friday instead" or "make it to 2026-11-13 instead" -> update end_date only
                 if (
                     parsed.start_date == parsed.end_date
-                    and re.search(r"\b(?:until|till|through)\b", lower)
+                    and re.search(r"\b(?:until|till|through|to)\b", lower)
                     and not re.search(r"\bfrom\b", lower)
+                    and parsed.end_date.isoformat() >= new_args.get("start_date", "")
                 ):
                     new_args["end_date"] = parsed.end_date.isoformat()
                 else:
@@ -869,38 +870,42 @@ class ChatOrchestrator:
             tool_calls_acc: list[ToolCallRecord] = []
 
             if not req_id:
-                list_res, list_rec = self.tool_registry.run_read_tool(
-                    "list_leave_requests",
-                    {"employee_id": requester.employee_id},
-                    requester,
-                    employee_emails,
-                )
-                all_reqs = (list_res or {}).get("requests", [])
+                with get_connection(self.db_path, readonly=True) as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT request_id, leave_type, start_date, end_date, working_days, status
+                        FROM leave_requests
+                        WHERE employee_id = ? AND status IN ('pending', 'approved')
+                        ORDER BY start_date ASC, created_at ASC
+                        """,
+                        (requester.employee_id,),
+                    ).fetchall()
                 cancellable = [
-                    r
-                    for r in all_reqs
-                    if r["status"] in ("pending", "approved")
-                    and date.fromisoformat(r["start_date"]) > app_today
+                    dict(r)
+                    for r in rows
+                    if date.fromisoformat(r["start_date"]) > app_today
                 ]
-                # Narrow by date or leave_type if user provided them
+                # Narrow unconditionally by leave_type or date if user specified them
                 if plan.leave_type:
-                    by_type = [r for r in cancellable if r["leave_type"] == plan.leave_type]
-                    if by_type:
-                        cancellable = by_type
+                    cancellable = [r for r in cancellable if r["leave_type"] == plan.leave_type]
                 if date_parse.start_date:
                     s_iso = date_parse.start_date.isoformat()
-                    by_date = [r for r in cancellable if r["start_date"] == s_iso]
-                    if by_date:
-                        cancellable = by_date
+                    cancellable = [r for r in cancellable if r["start_date"] == s_iso]
 
                 if len(cancellable) == 0:
+                    _, list_rec = self.tool_registry.run_read_tool(
+                        "list_leave_requests",
+                        {"employee_id": requester.employee_id},
+                        requester,
+                        employee_emails,
+                    )
                     tool_calls_acc.append(list_rec)
                     return self._finalize_response(
                         request_id=request_id,
                         session_id=session_id,
                         requester=requester,
                         user_message=message,
-                        answer="You have no upcoming pending or approved leave requests eligible for cancellation.",
+                        answer="You have no upcoming pending or approved leave requests matching that description that can be cancelled.",
                         route="tool",
                         citations=[],
                         tool_calls=tool_calls_acc,
@@ -932,7 +937,6 @@ class ChatOrchestrator:
                         allowed_policy_emails=set(),
                         started_at=started_at,
                     )
-                tool_calls_acc.append(list_rec)
                 req_id = cancellable[0]["request_id"]
 
             preview, err, cancel_rec = self.tool_registry.propose_cancel_leave(

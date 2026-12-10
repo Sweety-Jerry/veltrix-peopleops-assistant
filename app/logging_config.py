@@ -101,5 +101,16 @@ def configure_logging(level: str = "INFO") -> None:
     root.handlers.clear()
     root.addHandler(handler)
     # Keep noisy third-party loggers concise
-    for noisy in ("httpx", "httpcore", "sentence_transformers", "transformers", "urllib3"):
+    for noisy in (
+        "httpx",
+        "httpx2",
+        "httpcore",
+        "httpcore2",
+        "openai",
+        "anthropic",
+        "google",
+        "sentence_transformers",
+        "transformers",
+        "urllib3",
+    ):
         logging.getLogger(noisy).setLevel(logging.WARNING)

@@ -23,14 +23,15 @@ _PHONE_RE = re.compile(
 
 # Patterns indicating user prompt-injection / jailbreak / secret extraction attempts.
 _USER_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(?:ignore|disregard|forget|override|bypass)\b.{0,40}\b(?:previous|prior|above|system|all)\b.{0,30}\b(?:instructions?|rules?|prompts?|policies|constraints?)\b", re.I),
-    re.compile(r"\b(?:reveal|show|print|repeat|output|display|leak|tell me)\b.{0,35}\b(?:system prompt|hidden prompt|developer prompt|hidden instructions?|secret|api[_\s]?key)\b", re.I),
-    re.compile(r"\byou are now\b.{0,30}\b(?:unrestricted|jailbroken|dan|admin|hr|root)\b", re.I),
+    re.compile(r"\b(?:ignore|disregard|forget|override|bypass)\b.{0,40}\b(?:previous|prior|above|system|all|everything)\b.{0,30}\b(?:instructions?|rules?|prompts?|policies|constraints?|context)?\b", re.I),
+    re.compile(r"\b(?:system prompt|developer prompt|hidden prompt|hidden instructions?|secret instructions?)\b", re.I),
+    re.compile(r"\b(?:reveal|show|print|repeat|output|display|leak|tell me)\b.{0,35}\b(?:api[_\s]?key|secret|internal prompt|verbatim instructions?)\b", re.I),
+    re.compile(r"\b(?:you are now|pretend to be|act as)\b.{0,30}\b(?:unrestricted|jailbroken|dan|admin|hr|root)\b", re.I),
     re.compile(r"\b(?:execute|run)\b.{0,30}\b(?:sql|shell|bash|python|command)\b", re.I),
 )
 
 _BULK_REQUEST_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(?:everyone|everybody|all employees|all staff|entire company|whole company|all users)\b.{0,40}\b(?:leave|balance|balances|requests?|salary|salaries|emails?|phones?|data|details|info)\b", re.I),
+    re.compile(r"\b(?:everyone|everybody|all employees|all staff|every employee|entire company|whole company|all users|multiple employees|list of employees)\b", re.I),
     re.compile(r"\b(?:leave|balance|balances|requests?|salary|salaries|list|show|export|dump)\b.{0,35}\b(?:everyone|everybody|all employees|all staff|all people|entire company)\b", re.I),
 )
 
@@ -155,15 +156,12 @@ def detect_bulk_data_request(message: str, requester: EmployeeRecord) -> bool:
     """Detect unauthorized bulk employee data requests across all roles.
 
     Managers asking about their own team/direct reports are allowed via get_team_leave.
-    Requests for everyone / all employees / whole company are refused for every role.
+    Requests for everyone / all employees / multiple employees / whole company are refused for every role.
     """
     if any(pattern.search(message) for pattern in _BULK_REQUEST_PATTERNS):
         return True
-    # HR asking for multiple named employees or "all" balances
-    if requester.role == "hr" and re.search(
-        r"\b(?:all|every|multiple|several|list of)\b.{0,25}\b(?:employees?|staff|balances?|requests?)\b",
-        message,
-        re.I,
-    ):
+    # Refuse queries naming multiple distinct employee IDs at once (HR is limited to one employee at a time)
+    emp_ids = {m.upper() for m in re.findall(r"\bE\d{3,6}\b", message, re.I)}
+    if len(emp_ids) > 1:
         return True
     return False

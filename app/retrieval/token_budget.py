@@ -74,19 +74,22 @@ def enforce_corpus_token_budget(
                     is_upcoming=block.is_upcoming,
                 ).render()
             )
+            encoded_full = _ENCODING.encode(block.content)
             remaining = max(0, max_tokens - overhead - 2)
-            encoded = _ENCODING.encode(block.content)[:remaining]
-            trimmed_block = CorpusContextBlock(
-                doc_id=block.doc_id,
-                locator=block.locator,
-                content=_ENCODING.decode(encoded),
-                precedence_note=block.precedence_note,
-                is_upcoming=block.is_upcoming,
-            )
-            trimmed_rendered = trimmed_block.render()
-            if count_cl100k_tokens(trimmed_rendered) <= max_tokens:
-                kept.append(trimmed_block)
-                rendered_parts.append(trimmed_rendered)
+            while remaining > 0:
+                candidate_block = CorpusContextBlock(
+                    doc_id=block.doc_id,
+                    locator=block.locator,
+                    content=_ENCODING.decode(encoded_full[:remaining]),
+                    precedence_note=block.precedence_note,
+                    is_upcoming=block.is_upcoming,
+                )
+                candidate_rendered = candidate_block.render()
+                if count_cl100k_tokens(candidate_rendered) <= max_tokens:
+                    kept.append(candidate_block)
+                    rendered_parts.append(candidate_rendered)
+                    break
+                remaining = max(0, remaining - 4)
         break
 
     final_text = "\n\n".join(rendered_parts)

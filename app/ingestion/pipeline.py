@@ -92,7 +92,10 @@ def extract_holidays_from_document(entry: ManifestEntry, extracted: ExtractedDoc
 
             # Skip document metadata tables (Document ID, Effective date, etc.)
             first_col_values = {r[0].lower() for r in data_rows if r}
-            if first_col_values & _META_ROW_KEYS:
+            header_joined = " ".join(c.lower() for c in data_rows[0])
+            if (first_col_values & _META_ROW_KEYS) or (
+                "document id" in header_joined and "effective date" in header_joined
+            ):
                 continue
 
             # Identify header row if present

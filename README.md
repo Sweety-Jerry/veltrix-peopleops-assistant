@@ -264,5 +264,5 @@ curl -s -X POST http://localhost:8000/chat \
 | 4. No LLM call contains > 3,000 corpus tokens (`cl100k_base`) | **Verified (Passed)** | `tests/test_token_budget.py` verifies exact `<= 3,000` token enforcement across multiple blocks, oversized blocks, retries, and `corpus_tokens` structured logs. |
 | 5. Works on modified corpus and reflects changed values | **Verified (Passed)** | `tests/test_modified_corpus.py::test_must_pass_check_5_modified_corpus_and_database` modifies policy values, adds a holiday calendar, promotes an employee role, updates balances, and verifies updated behavior without code changes. |
 
-Test run: `make test PYTHON=d:\Mallow\.venv\Scripts\python.exe` -> **38 passed, 1 skipped** (live OpenAI smoke test skipped without `RUN_LIVE_LLM_TESTS=1` / API key); `ruff check app tests` -> **0 errors**.
+Test run: `make test PYTHON=d:\Mallow\.venv\Scripts\python.exe` -> **39 passed, 1 skipped** (live OpenAI smoke test skipped without `RUN_LIVE_LLM_TESTS=1` / API key); `ruff check app tests` -> **0 errors**.
 

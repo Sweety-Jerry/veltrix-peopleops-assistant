@@ -149,3 +149,48 @@ def test_proposal_abandoned_on_unrelated_message_and_revalidated_if_db_changes(
         assert dc["route"] == "tool"
         assert dc["pending_confirmation"] is False
         assert dc["tool_calls"][0]["status"] == "error"
+
+
+def test_cancel_leave_two_step_confirmation_and_type_filter(
+    test_app, test_settings: Settings
+) -> None:
+    with TestClient(test_app) as client:
+        # E2004 has a pending ANNUAL request starting 2026-11-09, and NO upcoming SICK request.
+        r_wrong_type = client.post(
+            "/chat",
+            headers={"X-Employee-Id": "E2004"},
+            json={"session_id": "cancel-1", "message": "Cancel my sick leave request."},
+        )
+        assert r_wrong_type.status_code == 200
+        assert r_wrong_type.json()["pending_confirmation"] is False
+        assert "no upcoming" in r_wrong_type.json()["answer"].lower()
+
+        # Now cancel the annual leave request: Step 1 propose -> Step 2 confirm -> balance restored (3.5 + 4 = 7.5)
+        r_prop = client.post(
+            "/chat",
+            headers={"X-Employee-Id": "E2004"},
+            json={"session_id": "cancel-1", "message": "Cancel my annual leave request."},
+        )
+        assert r_prop.status_code == 200
+        dp = r_prop.json()
+        assert dp["route"] == "tool"
+        assert dp["pending_confirmation"] is True
+        assert dp["tool_calls"][0]["name"] == "cancel_leave"
+        assert dp["tool_calls"][0]["status"] == "pending_confirmation"
+
+        r_ok = client.post(
+            "/chat",
+            headers={"X-Employee-Id": "E2004"},
+            json={"session_id": "cancel-1", "message": "confirm"},
+        )
+        assert r_ok.status_code == 200
+        dok = r_ok.json()
+        assert dok["route"] == "tool"
+        assert dok["pending_confirmation"] is False
+        assert dok["tool_calls"][0]["status"] == "success"
+
+        with get_connection(test_settings.db_path, readonly=True) as conn:
+            bal = conn.execute(
+                "SELECT balance_days FROM leave_balances WHERE employee_id='E2004' AND leave_type='annual'"
+            ).fetchone()
+            assert float(bal["balance_days"]) == 7.5

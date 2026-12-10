@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -29,30 +28,16 @@ def test_must_pass_check_5_modified_corpus_and_database(
         encoding="utf-8",
     )
 
-    # 2. Add a brand-new regional holiday calendar addendum (Markdown) to manifest + corpus
-    #    making 2026-11-10 a public holiday in India as well
-    extra_cal = corpus_dir / "holiday_calendar_india_extra.md"
-    extra_cal.write_text(
-        "# Holiday Calendar 2026 Addendum: India\n\n"
-        "## 1. Additional Public Holidays 2026\n\n"
-        "| Date | Day | Holiday |\n"
-        "| --- | --- | --- |\n"
-        "| 10 November 2026 | Tuesday | Extra Company Holiday |\n",
+    # 2. Modify an existing HTML holiday calendar (US calendar: add 11 November 2026 Veterans Day)
+    #    while preserving all existing US holidays (e.g. Thanksgiving 2026-11-26)
+    us_cal = corpus_dir / "holiday_calendar_us_2026.html"
+    us_cal.write_text(
+        us_cal.read_text(encoding="utf-8").replace(
+            "</tbody>",
+            "<tr><td>11 November 2026</td><td>Wednesday</td><td>Veterans Day</td></tr></tbody>",
+        ),
         encoding="utf-8",
     )
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest.append(
-        {
-            "doc_id": "CAL-HOL-IN-EXTRA",
-            "file": "holiday_calendar_india_extra.md",
-            "title": "Holiday Calendar 2026 Addendum: India",
-            "doc_type": "calendar",
-            "regions": ["IN"],
-            "effective_date": "2026-07-01",
-            "access_level": "all",
-        }
-    )
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     # 3. Modify employee role & balance in DB (promote E2004 to manager, set annual balance to 22.0)
     with write_transaction(db_path) as conn:
@@ -107,15 +92,23 @@ def test_must_pass_check_5_modified_corpus_and_database(
         assert r_bal.status_code == 200
         assert "22" in r_bal.json()["answer"]
 
-        # Modified holiday calendar reflected in working-day calculation:
-        # 2026-11-10 (Tuesday) is now a public holiday under CAL-HOL-IN-EXTRA (2026-07-01 > 2026-01-01)
-        r_apply = client.post(
+        # Modified US holiday calendar reflected in working-day calculation for US employee E3004:
+        # 2026-11-11 (Wednesday) is now a US public holiday, while Thanksgiving (2026-11-26) remains intact.
+        r_apply_added = client.post(
             "/chat",
-            headers={"X-Employee-Id": "E2004"},
-            json={"session_id": "mod-1", "message": "Apply for annual leave on 2026-11-10."},
+            headers={"X-Employee-Id": "E3004"},
+            json={"session_id": "mod-us", "message": "Apply for annual leave on 2026-11-11."},
         )
-        assert r_apply.status_code == 200
-        # Because 2026-11-10 is now a public holiday, it has 0 working days and must be rejected!
-        assert r_apply.json()["route"] == "tool"
-        assert r_apply.json()["tool_calls"][0]["status"] == "error"
-        assert "zero working days" in r_apply.json()["answer"].lower()
+        assert r_apply_added.status_code == 200
+        assert r_apply_added.json()["route"] == "tool"
+        assert r_apply_added.json()["tool_calls"][0]["status"] == "error"
+        assert "zero working days" in r_apply_added.json()["answer"].lower()
+
+        r_apply_existing_hol = client.post(
+            "/chat",
+            headers={"X-Employee-Id": "E3004"},
+            json={"session_id": "mod-us", "message": "Apply for annual leave on 2026-11-26."},
+        )
+        assert r_apply_existing_hol.status_code == 200
+        assert r_apply_existing_hol.json()["tool_calls"][0]["status"] == "error"
+        assert "zero working days" in r_apply_existing_hol.json()["answer"].lower()

@@ -152,10 +152,16 @@ def parse_leave_date_range(message: str, app_today: date) -> DateRangeParseResul
         start, end = _next_week_range(app_today)
         return DateRangeParseResult(start_date=start, end_date=end)
 
-    if re.search(r"\bthis week\b", lower):
+    if re.search(r"\bthis\s+(?:week|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b", lower):
         return DateRangeParseResult(
             is_ambiguous=True,
-            reason="'This week' is ambiguous because part of the week may already have passed. Please provide exact dates.",
+            reason="That date phrase is ambiguous. Please provide exact start and end dates (YYYY-MM-DD).",
+        )
+
+    if re.search(r"\blast\s+(?:week|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b", lower):
+        return DateRangeParseResult(
+            is_past_implicit=True,
+            reason="That date phrase refers to a past date. Please specify future leave dates (YYYY-MM-DD).",
         )
 
     # Check "from X to Y" or "X to Y" or "X through Y" or "between X and Y"
