@@ -10,6 +10,11 @@ from pathlib import Path
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+GROQ_DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
+OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
+SUPPORTED_LLM_PROVIDERS = frozenset({"groq", "openai"})
+
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and optional .env file."""
@@ -25,13 +30,19 @@ class Settings(BaseSettings):
     db_path: Path = Field(default=Path("./data/veltrix.db"), alias="DB_PATH")
     app_today: str = Field(default="", alias="APP_TODAY")
 
-    llm_provider: str = Field(default="openai", alias="LLM_PROVIDER")
+    llm_provider: str = Field(default="groq", alias="LLM_PROVIDER")
+    groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
+    groq_base_url: str = Field(default=GROQ_DEFAULT_BASE_URL, alias="GROQ_BASE_URL")
+    groq_model: str = Field(default=GROQ_DEFAULT_MODEL, alias="GROQ_MODEL")
+
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
-    anthropic_api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")
-    google_api_key: str = Field(default="", alias="GOOGLE_API_KEY")
+    openai_base_url: str = Field(default="", alias="OPENAI_BASE_URL")
+    openai_model: str = Field(default=OPENAI_DEFAULT_MODEL, alias="OPENAI_MODEL")
+
     llm_model: str = Field(default="", alias="LLM_MODEL")
     llm_temperature: float = Field(default=0.0, alias="LLM_TEMPERATURE")
     llm_timeout_seconds: float = Field(default=20.0, alias="LLM_TIMEOUT_SECONDS")
+    llm_retry_backoff_seconds: float = Field(default=0.5, alias="LLM_RETRY_BACKOFF_SECONDS")
 
     embedding_model: str = Field(
         default="sentence-transformers/all-MiniLM-L6-v2",
@@ -54,10 +65,12 @@ class Settings(BaseSettings):
 
     @field_validator("llm_provider")
     @classmethod
-    def normalize_provider(cls, value: str) -> str:
-        normalized = (value or "openai").strip().lower()
-        if normalized in {"gemini", "google-genai", "google_genai"}:
-            return "google"
+    def validate_provider(cls, value: str) -> str:
+        normalized = (value or "groq").strip().lower()
+        if normalized not in SUPPORTED_LLM_PROVIDERS:
+            raise ValueError(
+                f"Unsupported LLM_PROVIDER '{normalized}'. Supported providers: groq, openai."
+            )
         return normalized
 
     def get_today(self) -> date:
@@ -69,15 +82,24 @@ class Settings(BaseSettings):
         return date.today()
 
     def get_resolved_llm_model(self) -> str:
-        """Return configured LLM_MODEL or sensible default for the active provider."""
+        """Return configured LLM_MODEL or provider-specific model/default."""
         if self.llm_model.strip():
             return self.llm_model.strip()
-        defaults = {
-            "openai": "gpt-4o-mini",
-            "anthropic": "claude-3-5-haiku-latest",
-            "google": "gemini-2.5-flash",
-        }
-        return defaults.get(self.llm_provider, "gpt-4o-mini")
+        if self.llm_provider == "groq":
+            return self.groq_model.strip() or GROQ_DEFAULT_MODEL
+        return self.openai_model.strip() or OPENAI_DEFAULT_MODEL
+
+    def get_resolved_api_key(self) -> str:
+        """Return API key exclusively for the active LLM_PROVIDER (never cross-fallback)."""
+        if self.llm_provider == "groq":
+            return self.groq_api_key.strip()
+        return self.openai_api_key.strip()
+
+    def get_resolved_base_url(self) -> str | None:
+        """Return OpenAI-compatible base_url for the active LLM_PROVIDER."""
+        if self.llm_provider == "groq":
+            return self.groq_base_url.strip() or GROQ_DEFAULT_BASE_URL
+        return self.openai_base_url.strip() or None
 
 
 @lru_cache(maxsize=1)

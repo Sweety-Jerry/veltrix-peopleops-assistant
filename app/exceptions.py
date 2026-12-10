@@ -37,3 +37,7 @@ class ToolAccessDeniedError(VeltrixError):
 
 class LLMProviderError(VeltrixError):
     """Raised when an LLM call fails or returns an unusable response."""
+
+
+class LLMRateLimitError(LLMProviderError):
+    """Raised when the active LLM provider hits rate limits or quota exhaustion."""

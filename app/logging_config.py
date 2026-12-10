@@ -107,8 +107,6 @@ def configure_logging(level: str = "INFO") -> None:
         "httpcore",
         "httpcore2",
         "openai",
-        "anthropic",
-        "google",
         "sentence_transformers",
         "transformers",
         "urllib3",

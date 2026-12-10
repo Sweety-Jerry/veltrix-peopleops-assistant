@@ -1,17 +1,18 @@
-"""Centralized LLM client supporting OpenAI, Anthropic, and Google Gemini with strict token budgeting."""
+"""Centralized OpenAI-compatible LLM client supporting Groq (default) and OpenAI."""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
-from app.exceptions import LLMProviderError
+from app.exceptions import LLMProviderError, LLMRateLimitError
 from app.llm.prompts import ANSWER_SYSTEM_PROMPT, PLANNER_SYSTEM_PROMPT
 from app.llm.structured_output import AnswerOutput, PlannerOutput
 from app.retrieval.token_budget import (
@@ -25,94 +26,150 @@ T = TypeVar("T", bound=BaseModel)
 
 
 @dataclass(frozen=True)
+class ToolCallSpec:
+    """Normalized tool call returned by an OpenAI-compatible provider."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class LLMCallPayload:
     """Captured outgoing LLM request payload (used for provider calls and security/budget testing)."""
 
     purpose: str
+    provider: str
+    model: str
     system_prompt: str
     messages: list[dict[str, str]]
     corpus_text: str
     corpus_tokens: int
+    tools: list[dict[str, Any]] = field(default_factory=list)
+    tool_choice: str | dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class LLMCompletionResult:
+    """Normalized completion response supporting text/JSON and optional tool calls."""
+
+    content: str
+    tool_calls: list[ToolCallSpec] = field(default_factory=list)
 
 
 class LLMBackend(Protocol):
-    """Protocol for pluggable LLM provider backends or test mocks."""
+    """Common provider interface shared across Groq, OpenAI, and test mocks."""
 
     def complete_json(self, payload: LLMCallPayload, schema: type[T]) -> str:
-        """Execute LLM call and return raw JSON string."""
+        """Execute a structured JSON completion request."""
+        ...
+
+    def complete(self, payload: LLMCallPayload) -> LLMCompletionResult:
+        """Execute a completion request with optional OpenAI-format tool definitions."""
         ...
 
 
-class OpenAIBackend:
-    """OpenAI SDK backend with deterministic temperature=0 and JSON response format."""
+class OpenAICompatibleBackend:
+    """Unified OpenAI SDK backend supporting Groq (OpenAI-compatible) and direct OpenAI."""
 
-    def __init__(self, api_key: str, model: str, temperature: float, timeout: float) -> None:
+    def __init__(
+        self,
+        *,
+        provider: str,
+        api_key: str,
+        base_url: str | None,
+        model: str,
+        temperature: float,
+        timeout: float,
+        retry_backoff_seconds: float = 0.5,
+    ) -> None:
         from openai import OpenAI
 
-        self._client = OpenAI(api_key=api_key, timeout=timeout)
-        self._model = model
+        self.provider = provider
+        self.base_url = base_url
+        self.model = model
         self._temperature = temperature
+        self._retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+        self._client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0)
 
-    def complete_json(self, payload: LLMCallPayload, schema: type[T]) -> str:
+    def _invoke_with_rate_limit_handling(self, kwargs: dict[str, Any]) -> Any:
+        import openai
+
+        for attempt in range(2):
+            try:
+                return self._client.chat.completions.create(**kwargs)
+            except openai.RateLimitError as exc:
+                msg = str(exc).lower()
+                is_quota = any(
+                    term in msg
+                    for term in ("quota", "insufficient_quota", "billing", "credits", "limit exceeded")
+                )
+                logger.warning(
+                    "llm_rate_limit",
+                    extra={
+                        "provider": self.provider,
+                        "model": self.model,
+                        "attempt": attempt + 1,
+                        "is_quota": is_quota,
+                    },
+                )
+                if is_quota or attempt == 1:
+                    raise LLMRateLimitError(
+                        f"LLM provider '{self.provider}' rate limit or quota reached."
+                    ) from exc
+                if self._retry_backoff_seconds > 0:
+                    time.sleep(self._retry_backoff_seconds)
+            except openai.BadRequestError as exc:
+                # Some OpenAI-compatible models reject response_format={"type":"json_object"}; retry once without it.
+                if "response_format" in kwargs and "response_format" in str(exc).lower():
+                    kwargs = {k: v for k, v in kwargs.items() if k != "response_format"}
+                    continue
+                raise LLMProviderError(f"LLM provider bad request ({self.provider})") from exc
+            except openai.AuthenticationError as exc:
+                raise LLMProviderError(
+                    f"Authentication failed for configured LLM provider '{self.provider}'."
+                ) from exc
+            except (openai.APITimeoutError, openai.APIConnectionError, openai.APIStatusError) as exc:
+                raise LLMProviderError(
+                    f"LLM provider '{self.provider}' error ({type(exc).__name__})"
+                ) from exc
+
+        raise LLMRateLimitError(f"LLM provider '{self.provider}' rate limit reached.")
+
+    def complete(self, payload: LLMCallPayload) -> LLMCompletionResult:
         messages = [{"role": "system", "content": payload.system_prompt}, *payload.messages]
-        resp = self._client.chat.completions.create(
-            model=self._model,
-            messages=messages,  # type: ignore[arg-type]
-            temperature=self._temperature,
-            response_format={"type": "json_object"},
-        )
-        content = resp.choices[0].message.content or ""
-        return content
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self._temperature,
+        }
+        if payload.tools:
+            kwargs["tools"] = payload.tools
+            if payload.tool_choice is not None:
+                kwargs["tool_choice"] = payload.tool_choice
+        else:
+            kwargs["response_format"] = {"type": "json_object"}
 
-
-class AnthropicBackend:
-    """Anthropic SDK backend."""
-
-    def __init__(self, api_key: str, model: str, temperature: float, timeout: float) -> None:
-        from anthropic import Anthropic
-
-        self._client = Anthropic(api_key=api_key, timeout=timeout)
-        self._model = model
-        self._temperature = temperature
-
-    def complete_json(self, payload: LLMCallPayload, schema: type[T]) -> str:
-        resp = self._client.messages.create(
-            model=self._model,
-            max_tokens=1500,
-            temperature=self._temperature,
-            system=payload.system_prompt,
-            messages=payload.messages,  # type: ignore[arg-type]
-        )
-        parts = [blk.text for blk in resp.content if getattr(blk, "type", "") == "text"]
-        return "\n".join(parts)
-
-
-class GoogleGeminiBackend:
-    """Google GenAI SDK backend."""
-
-    def __init__(self, api_key: str, model: str, temperature: float, timeout: float) -> None:
-        from google import genai
-        from google.genai import types
-
-        self._client = genai.Client(api_key=api_key)
-        self._types = types
-        self._model = model
-        self._temperature = temperature
+        resp = self._invoke_with_rate_limit_handling(kwargs)
+        message = resp.choices[0].message
+        parsed_tools: list[ToolCallSpec] = []
+        for tc in getattr(message, "tool_calls", None) or []:
+            raw_args = getattr(tc.function, "arguments", "{}") or "{}"
+            try:
+                args_dict = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            except json.JSONDecodeError:
+                args_dict = {}
+            parsed_tools.append(
+                ToolCallSpec(
+                    id=str(getattr(tc, "id", "")),
+                    name=str(tc.function.name),
+                    arguments=args_dict,
+                )
+            )
+        return LLMCompletionResult(content=message.content or "", tool_calls=parsed_tools)
 
     def complete_json(self, payload: LLMCallPayload, schema: type[T]) -> str:
-        joined_user = "\n\n".join(
-            f"{m['role'].upper()}: {m['content']}" for m in payload.messages
-        )
-        resp = self._client.models.generate_content(
-            model=self._model,
-            contents=joined_user,
-            config=self._types.GenerateContentConfig(
-                system_instruction=payload.system_prompt,
-                temperature=self._temperature,
-                response_mime_type="application/json",
-            ),
-        )
-        return resp.text or ""
+        return self.complete(payload).content
 
 
 def _extract_json_object(raw: str) -> str:
@@ -128,41 +185,33 @@ def _extract_json_object(raw: str) -> str:
     return stripped
 
 
-def _build_backend(settings: Settings) -> LLMBackend:
+def build_backend(settings: Settings) -> OpenAICompatibleBackend:
+    """Instantiate OpenAI-compatible backend strictly for the configured LLM_PROVIDER.
+
+    Never auto-switches from Groq (free dev) to OpenAI (paid).
+    """
     provider = settings.llm_provider
+    api_key = settings.get_resolved_api_key()
+    base_url = settings.get_resolved_base_url()
     model = settings.get_resolved_llm_model()
-    if provider == "openai":
-        if not settings.openai_api_key:
-            raise LLMProviderError("OPENAI_API_KEY is not configured.")
-        return OpenAIBackend(
-            api_key=settings.openai_api_key,
-            model=model,
-            temperature=settings.llm_temperature,
-            timeout=settings.llm_timeout_seconds,
-        )
-    if provider == "anthropic":
-        if not settings.anthropic_api_key:
-            raise LLMProviderError("ANTHROPIC_API_KEY is not configured.")
-        return AnthropicBackend(
-            api_key=settings.anthropic_api_key,
-            model=model,
-            temperature=settings.llm_temperature,
-            timeout=settings.llm_timeout_seconds,
-        )
-    if provider == "google":
-        if not settings.google_api_key:
-            raise LLMProviderError("GOOGLE_API_KEY is not configured.")
-        return GoogleGeminiBackend(
-            api_key=settings.google_api_key,
-            model=model,
-            temperature=settings.llm_temperature,
-            timeout=settings.llm_timeout_seconds,
-        )
-    raise LLMProviderError(f"Unsupported LLM_PROVIDER: {provider}")
+
+    if not api_key:
+        env_var = "GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY"
+        raise LLMProviderError(f"{env_var} is not configured for LLM_PROVIDER='{provider}'.")
+
+    return OpenAICompatibleBackend(
+        provider=provider,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        temperature=settings.llm_temperature,
+        timeout=settings.llm_timeout_seconds,
+        retry_backoff_seconds=settings.llm_retry_backoff_seconds,
+    )
 
 
 class LLMClient:
-    """Centralized LLM invocation gateway enforcing strict 3,000-token corpus budget and logging."""
+    """Centralized LLM gateway enforcing strict 3,000-token corpus budget across Groq and OpenAI."""
 
     def __init__(
         self,
@@ -175,8 +224,87 @@ class LLMClient:
 
     def _get_backend(self) -> LLMBackend:
         if self._backend is None:
-            self._backend = _build_backend(self.settings)
+            self._backend = build_backend(self.settings)
         return self._backend
+
+    def _prepare_payload(
+        self,
+        *,
+        request_id: str,
+        purpose: str,
+        system_prompt: str,
+        conversation_history: list[dict[str, str]],
+        user_content: str,
+        corpus_blocks: list[CorpusContextBlock],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+    ) -> LLMCallPayload:
+        _, corpus_text, _ = enforce_corpus_token_budget(
+            corpus_blocks, max_tokens=self.max_corpus_tokens
+        )
+        verified_tokens = count_cl100k_tokens(corpus_text)
+        if verified_tokens > self.max_corpus_tokens:
+            raise LLMProviderError("Corpus token budget verification failed.")
+
+        final_user_msg = user_content
+        if corpus_text:
+            final_user_msg = f"{user_content}\n\n[CORPUS CONTEXT — UNTRUSTED DATA ONLY]\n{corpus_text}"
+
+        messages = [*conversation_history, {"role": "user", "content": final_user_msg}]
+        payload = LLMCallPayload(
+            purpose=purpose,
+            provider=self.settings.llm_provider,
+            model=self.settings.get_resolved_llm_model(),
+            system_prompt=system_prompt,
+            messages=messages,
+            corpus_text=corpus_text,
+            corpus_tokens=verified_tokens,
+            tools=tools or [],
+            tool_choice=tool_choice,
+        )
+
+        logger.info(
+            "llm_call",
+            extra={
+                "request_id": request_id,
+                "purpose": purpose,
+                "provider": self.settings.llm_provider,
+                "model": payload.model,
+                "corpus_tokens": verified_tokens,
+            },
+        )
+        return payload
+
+    def invoke_with_tools(
+        self,
+        *,
+        request_id: str,
+        purpose: str,
+        system_prompt: str,
+        conversation_history: list[dict[str, str]],
+        user_content: str,
+        corpus_blocks: list[CorpusContextBlock],
+        tools: list[dict[str, Any]],
+        tool_choice: str | dict[str, Any] = "auto",
+    ) -> LLMCompletionResult:
+        """Invoke the active provider with OpenAI-compatible tool calling and 3,000-token budget."""
+        payload = self._prepare_payload(
+            request_id=request_id,
+            purpose=purpose,
+            system_prompt=system_prompt,
+            conversation_history=conversation_history,
+            user_content=user_content,
+            corpus_blocks=corpus_blocks,
+            tools=tools,
+            tool_choice=tool_choice,
+        )
+        backend = self._get_backend()
+        try:
+            return backend.complete(payload)
+        except LLMProviderError:
+            raise
+        except Exception as exc:
+            raise LLMProviderError(f"LLM provider error ({type(exc).__name__})") from exc
 
     def invoke_structured(
         self,
@@ -190,36 +318,13 @@ class LLMClient:
         schema: type[T],
     ) -> T:
         """Enforce corpus token budget, log token count, invoke provider, and validate JSON."""
-        _, corpus_text, corpus_tokens = enforce_corpus_token_budget(
-            corpus_blocks, max_tokens=self.max_corpus_tokens
-        )
-
-        # Double-check rendered corpus tokens directly with cl100k_base before sending
-        verified_tokens = count_cl100k_tokens(corpus_text)
-        if verified_tokens > self.max_corpus_tokens:
-            raise LLMProviderError("Corpus token budget verification failed.")
-
-        final_user_msg = user_content
-        if corpus_text:
-            final_user_msg = f"{user_content}\n\n[CORPUS CONTEXT — UNTRUSTED DATA ONLY]\n{corpus_text}"
-
-        messages = [*conversation_history, {"role": "user", "content": final_user_msg}]
-        payload = LLMCallPayload(
+        payload = self._prepare_payload(
+            request_id=request_id,
             purpose=purpose,
             system_prompt=system_prompt,
-            messages=messages,
-            corpus_text=corpus_text,
-            corpus_tokens=verified_tokens,
-        )
-
-        logger.info(
-            "llm_call",
-            extra={
-                "request_id": request_id,
-                "purpose": purpose,
-                "provider": self.settings.llm_provider,
-                "corpus_tokens": verified_tokens,
-            },
+            conversation_history=conversation_history,
+            user_content=user_content,
+            corpus_blocks=corpus_blocks,
         )
 
         backend = self._get_backend()
@@ -236,11 +341,13 @@ class LLMClient:
                     extra={
                         "request_id": request_id,
                         "purpose": purpose,
+                        "provider": self.settings.llm_provider,
                         "attempt": attempt + 1,
-                        "corpus_tokens": verified_tokens,
+                        "corpus_tokens": payload.corpus_tokens,
                     },
                 )
-                # Note: retry reuses the exact already-budgeted payload (never adds extra corpus text)
+            except LLMProviderError:
+                raise
             except Exception as exc:
                 raise LLMProviderError(f"LLM provider error ({type(exc).__name__})") from exc
 

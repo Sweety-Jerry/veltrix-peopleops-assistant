@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from app.config import Settings
 from app.date_parser import parse_leave_date_range
-from app.llm.client import LLMCallPayload, LLMClient
+from app.llm.client import LLMCallPayload, LLMClient, LLMCompletionResult
 from app.main import create_app
 
 T = TypeVar("T", bound=BaseModel)
@@ -61,6 +61,10 @@ class InspectableMockLLMBackend:
     def __init__(self, force_malformed_once: bool = False) -> None:
         self.captured_payloads: list[LLMCallPayload] = []
         self._force_malformed_once = force_malformed_once
+
+    def complete(self, payload: LLMCallPayload) -> LLMCompletionResult:
+        content = self.complete_json(payload, BaseModel)
+        return LLMCompletionResult(content=content)
 
     def complete_json(self, payload: LLMCallPayload, schema: type[T]) -> str:
         self.captured_payloads.append(payload)

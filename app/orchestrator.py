@@ -22,7 +22,7 @@ from app.date_parser import (
     parse_leave_date_range,
     resolve_policy_reference_date,
 )
-from app.exceptions import LLMProviderError
+from app.exceptions import LLMProviderError, LLMRateLimitError
 from app.llm.client import LLMClient
 from app.retrieval.retriever import PolicyRetriever, RetrievalResult
 from app.schemas import ChatResponse, Citation, EmployeeRecord, ToolCallRecord
@@ -695,6 +695,24 @@ class ChatOrchestrator:
                 date_hint=date_hint,
                 conversation_history=history,
             )
+        except LLMRateLimitError as exc:
+            logger.warning("planner_rate_limited", extra={"request_id": request_id, "error": str(exc)})
+            return self._finalize_response(
+                request_id=request_id,
+                session_id=session_id,
+                requester=requester,
+                user_message=message,
+                answer="The LLM provider is currently rate-limited or out of quota. Please try again shortly.",
+                route="no_answer",
+                citations=[],
+                tool_calls=[],
+                pending_confirmation=False,
+                disallowed_names=disallowed_names,
+                employee_emails=employee_emails,
+                employee_phones=employee_phones,
+                allowed_policy_emails=set(),
+                started_at=started_at,
+            )
         except LLMProviderError as exc:
             logger.error("planner_failed", extra={"request_id": request_id, "error": str(exc)})
             return self._finalize_response(
@@ -1165,6 +1183,24 @@ class ChatOrchestrator:
                 tool_data=tool_results,
                 corpus_blocks=retrieval.context_blocks,
                 conversation_history=history,
+            )
+        except LLMRateLimitError as exc:
+            logger.warning("answer_rate_limited", extra={"request_id": request_id, "error": str(exc)})
+            return self._finalize_response(
+                request_id=request_id,
+                session_id=session_id,
+                requester=requester,
+                user_message=message,
+                answer="The LLM provider is currently rate-limited or out of quota. Please try again shortly.",
+                route="no_answer" if not tool_calls_acc else "tool",
+                citations=[],
+                tool_calls=tool_calls_acc,
+                pending_confirmation=False,
+                disallowed_names=disallowed_names,
+                employee_emails=employee_emails,
+                employee_phones=employee_phones,
+                allowed_policy_emails=retrieval.allowed_policy_emails,
+                started_at=started_at,
             )
         except LLMProviderError as exc:
             logger.error("answer_generation_failed", extra={"request_id": request_id, "error": str(exc)})

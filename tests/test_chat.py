@@ -137,17 +137,20 @@ def test_all_six_routes_and_response_schema(test_app) -> None:
 
 
 @pytest.mark.skipif(
-    os.environ.get("RUN_LIVE_LLM_TESTS") != "1" or not os.environ.get("OPENAI_API_KEY"),
-    reason="Optional live LLM smoke test requires RUN_LIVE_LLM_TESTS=1 and OPENAI_API_KEY",
+    os.environ.get("RUN_LIVE_LLM_TESTS") != "1"
+    or (not os.environ.get("GROQ_API_KEY") and not os.environ.get("OPENAI_API_KEY")),
+    reason="Optional live LLM smoke test requires RUN_LIVE_LLM_TESTS=1 and GROQ_API_KEY or OPENAI_API_KEY",
 )
-def test_optional_live_openai_smoke(isolated_data_dir, tmp_path) -> None:
+def test_optional_live_llm_smoke(isolated_data_dir, tmp_path) -> None:
+    provider = os.environ.get("LLM_PROVIDER", "groq").strip().lower()
     cfg = Settings(
         CORPUS_DIR=isolated_data_dir / "corpus",
         MANIFEST_PATH=isolated_data_dir / "manifest.json",
         DB_PATH=isolated_data_dir / "veltrix.db",
         APP_TODAY="2026-10-15",
-        LLM_PROVIDER="openai",
-        OPENAI_API_KEY=os.environ["OPENAI_API_KEY"],
+        LLM_PROVIDER=provider,
+        GROQ_API_KEY=os.environ.get("GROQ_API_KEY", ""),
+        OPENAI_API_KEY=os.environ.get("OPENAI_API_KEY", ""),
         INDEX_CACHE_DIR=tmp_path / "live_cache",
     )
     app = create_app(settings=cfg, sync_startup=True)
